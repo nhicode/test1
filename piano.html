@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hai tay chơi piano từ MIDI</title>
+<style>
+html,body{margin:0;height:100%;background:#0d0c0b;color:#eee6da;font:13px system-ui,sans-serif;overflow:hidden}
+canvas{width:100%;height:100%;display:block}
+#ui{position:fixed;left:0;right:0;bottom:0;padding:10px 14px calc(10px + env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;background:#0d0c0bd9}
+button,select,.f{background:#eee6da;color:#171310;border:0;border-radius:6px;padding:7px 14px;font:inherit;font-weight:600;cursor:pointer}
+input[type=range]{accent-color:#d9a869}label{display:flex;gap:5px;align-items:center}
+#seek{flex:1;min-width:140px}#info{position:fixed;left:14px;top:calc(10px + env(safe-area-inset-top));text-shadow:0 1px 4px #000}
+</style></head><body>
+<canvas id="c"></canvas><div id="info">Bản demo. Kéo thả file .mid vào đây.<br><b id="now"></b></div>
+<div id="ui">
+<label class="f">Mở MIDI<input id="file" type="file" accept=".mid,.midi,.kar,.rmi" hidden></label>
+<button id="play">Phát</button><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><span id="time"></span>
+<label>Tốc độ<select id="spd"><option>0.5</option><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option></select></label>
+<label>Âm<input id="vol" type="range" min="0" max="1" step="0.05" value="0.7"></label>
+<label>Nét<select id="q"><option value="0.6">Nhẹ</option><option value="1" selected>Thường</option><option value="2">Siêu nét</option></select></label>
+<label><input id="tint" type="checkbox">Tô phím</label><label><input id="follow" type="checkbox" checked>Camera theo tay</label>
+</div>
+<script id="fs" type="x">#version 300 es
+precision highp float;out vec4 O;
+uniform vec2 R;uniform vec3 ro,ta,Lo[2],Hi[2];uniform vec4 J[44];uniform float P[88],tint,T,roll[48];
+const vec3 L=normalize(vec3(-.25,.85,.4));
+float h3(vec3 p){return fract(sin(dot(p,vec3(17.1,113.5,57.7)))*43758.5);}
+float ns(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(mix(h3(i),h3(i+vec3(1,0,0)),f.x),mix(h3(i+vec3(0,1,0)),h3(i+vec3(1,1,0)),f.x),f.y),mix(mix(h3(i+vec3(0,0,1)),h3(i+vec3(1,0,1)),f.x),mix(h3(i+vec3(0,1,1)),h3(i+1.),f.x),f.y),f.z);}
+float sm(float a,float b,float k){float h=clamp(.5+.5*(b-a)/k,0.,1.);return mix(b,a,h)-k*h*(1.-h);}
+float cap(vec3 p,vec4 a,vec4 b){vec3 pa=p-a.xyz,ba=b.xyz-a.xyz;float h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.);return length(pa-ba*h)-mix(a.w,b.w,h);}
+float skin(vec3 p,int o){vec4 w=J[o];float palm=1e3;
+ for(int f=0;f<5;f++){vec4 m=J[o+2+f*4];palm=sm(palm,cap(p,vec4(w.xyz,w.w*.85),vec4(m.xyz,m.w*1.08)),.5);}
+ palm=sm(palm,cap(p,J[o+2],J[o+6]),.7);float d=palm;
+ for(int f=0;f<5;f++){int i=o+2+f*4;float a=cap(p,J[i],J[i+1]),b=cap(p,J[i+1],J[i+2]),c=cap(p,J[i+2],J[i+3]);d=min(d,sm(palm,sm(sm(a,b,.07),c,.05),.28));}
+ return d;}
+float sleeve(vec3 p,int o){vec3 w=J[o].xyz,e=J[o+1].xyz,s=mix(w,e,.06),ba=e-s;float t=clamp(dot(p-s,ba)/dot(ba,ba),0.,1.);vec3 q=p-s-ba*t;
+ float an=atan(q.y,q.x),r=mix(1.22,2.85,smoothstep(.04,.45,t));
+ r+=.5*exp(-pow((t-.2)/.07,2.))-.3*exp(-pow((t-.11)/.025,2.));
+ r+=(1.-smoothstep(.08,.3,t))*.045*sin(an*11.+2.*ns(p*1.3))+.26*smoothstep(.1,.35,t)*sin(an*3.+t*19.+2.*ns(p*.6))*sin(t*27.-an*2.);
+ return (length(q)-r)*.6;}
+vec2 hand(vec3 p){float a=min(skin(p,0),skin(p,22)),b=min(sleeve(p,0),sleeve(p,22));return a<b?vec2(a,1):vec2(b,2);}
+vec2 aabb(vec3 o,vec3 d,vec3 a,vec3 b){vec3 i=1./d,t0=(a-o)*i,t1=(b-o)*i,n=min(t0,t1),f=max(t0,t1);return vec2(max(max(n.x,n.y),n.z),min(min(f.x,f.y),f.z));}
+float best;vec3 N;int M,K;
+void box(vec3 o,vec3 d,vec3 a,vec3 b,int m,int k){vec2 t=aabb(o,d,a,b);if(t.x<t.y&&t.x>0.&&t.x<best){best=t.x;M=m;K=k;vec3 q=(o+d*t.x-(a+b)*.5)/((b-a)*.5),u=abs(q);
+ N=u.x>u.y&&u.x>u.z?vec3(sign(q.x),0,0):u.y>u.z?vec3(0,sign(q.y),0):vec3(0,0,sign(q.z));}}
+const int SEM[7]=int[](0,2,4,5,7,9,11);const float OFF[7]=float[](-.1,.1,9.,-.15,0.,.15,9.);
+void white(vec3 o,vec3 d,int i){if(i<0||i>51)return;int l=(i+5)%7,k=12*((i+5)/7+1)+SEM[l]-21;float x=float(i);
+ box(o,d,vec3(x+.022,-1.,0),vec3(x+.978,-P[k]*.4,6.4),1,k);
+ if(OFF[l]<5.&&i<51){float c=x+1.+OFF[l];box(o,d,vec3(c-.29,-.45,0),vec3(c+.29,.55-P[k+1]*.27,4.05),2,k+1);}}
+void trace(vec3 o,vec3 d){best=1e4;M=0;K=-1;
+ vec2 s=aabb(o,d,vec3(0,-1,0),vec3(52,.55,6.4));
+ if(s.x<s.y){float x0=o.x+d.x*max(s.x,0.),x1=o.x+d.x*s.y;int i=int(floor(x0)),e=int(floor(x1)),st=x1>x0?1:-1;
+  for(int n=0;n<48;n++){white(o,d,i-st);white(o,d,i);white(o,d,i+st);if(best<1e3||i==e)break;i+=st;}}
+ box(o,d,vec3(-1,-1,-.2),vec3(53,.1,0),3,-1);box(o,d,vec3(-1.5,-2,-1.7),vec3(53.5,1.5,-.2),4,-1);
+ box(o,d,vec3(-1.5,1.5,-1.1),vec3(53.5,1.66,-.85),5,-1);box(o,d,vec3(-1.5,-2,-4.6),vec3(53.5,3.9,-1.7),6,-1);
+ box(o,d,vec3(-1.5,3.9,-8),vec3(53.5,4.15,-1.7),4,-1);box(o,d,vec3(15,4.15,-6.4),vec3(36,11,-5.8),7,-1);
+ box(o,d,vec3(21.5,4.15,-4.9),vec3(27.7,8.2,-4.6),4,-1);box(o,d,vec3(21.8,4.5,-4.61),vec3(27.4,7.9,-4.55),8,-1);
+ box(o,d,vec3(-1.5,-2.6,6.2),vec3(53.5,-1.02,7.),4,-1);box(o,d,vec3(-40,-30,-14),vec3(90,40,-13),9,-1);}
+float shadow(vec3 p){float r=1.;for(int h=0;h<2;h++){vec2 b=aabb(p,L,Lo[h],Hi[h]);if(b.x>b.y||b.y<0.)continue;float t=max(b.x,.14);
+ for(int i=0;i<28&&t<b.y;i++){float d=min(skin(p+L*t,h*22),sleeve(p+L*t,h*22));r=min(r,7.*d/t);if(r<.02)break;t+=clamp(d,.08,.9);}}return clamp(r,0.,1.);}
+vec3 env(vec3 r){return vec3(.04,.035,.03)+vec3(.75,.72,.68)*smoothstep(.55,.95,r.y)+vec3(1.,.9,.75)*pow(max(dot(r,normalize(vec3(-.6,.5,.2))),0.),30.);}
+void main(){vec2 uv=(gl_FragCoord.xy*2.-R)/R.y;vec3 f=normalize(ta-ro),ri=normalize(cross(f,vec3(0,1,0))),up=cross(ri,f);
+ vec3 d=normalize(f*3.2*min(1.,R.x/R.y/1.6)+ri*uv.x+up*uv.y);
+ trace(ro,d);float th=best,mh=0.;
+ for(int h=0;h<2;h++){vec2 b=aabb(ro,d,Lo[h],Hi[h]);if(b.x>b.y)continue;float t=max(b.x,0.);
+  for(int i=0;i<110&&t<min(b.y,th);i++){vec3 p=ro+d*t;float a=skin(p,h*22),s=sleeve(p,h*22),m=min(a,s);if(m<.004+float(i)*.0005){th=t;mh=a<s?1.:2.;break;}t+=m*.85;}}
+ vec3 p=ro+d*th,c,n=N;
+ if(mh>0.){vec2 e=vec2(.012,-.012);n=normalize(e.xyy*hand(p+e.xyy).x+e.yyx*hand(p+e.yyx).x+e.yxy*hand(p+e.yxy).x+e.xxx*hand(p+e.xxx).x);
+  float sh=shadow(p+n*.1),ao=clamp(.35+hand(p+n*.45).x*1.6,0.,1.);
+  if(mh<1.5){float nail=0.,crease=0.,tipred=0.;
+   for(int h=0;h<2;h++)for(int fi=0;fi<5;fi++){int i=h*22+2+fi*4;vec3 a=J[i+2].xyz,b=J[i+3].xyz,ba=b-a;float u=dot(p-a,ba)/dot(ba,ba);vec3 q=p-a-ba*u;
+    vec3 top=normalize(vec3(0,1,0)-normalize(ba)*normalize(ba).y);float w=J[i+3].w;
+    if(length(q)<w*1.5&&u>-.3&&u<1.5){nail=max(nail,smoothstep(.72,.82,dot(normalize(q),top))*smoothstep(.34,.44,u)*(1.-smoothstep(.98,1.08,u)));tipred=max(tipred,smoothstep(.3,1.,u));}
+    vec3 k=p-J[i+1].xyz;float g=length(k);if(g<.55)crease=max(crease,(1.-g/.55)*smoothstep(.5,1.,sin(dot(k,normalize(ba))*34.+ns(p*5.)*2.))*max(n.y,0.));}
+   n=normalize(n+(vec3(ns(p*14.),ns(p*14.+7.),ns(p*14.+13.))-.5)*.16*(1.-nail));
+   vec3 al=mix(vec3(.60,.34,.23),vec3(.68,.43,.31),ns(p*2.3));al=mix(al,vec3(.62,.24,.19),tipred*.35+ns(p*5.5)*.12);al*=1.-crease*.28;al=mix(al,vec3(.72,.34,.32),nail);
+   float nl=dot(n,L),w=clamp((nl+.45)/1.45,0.,1.);vec3 dif=vec3(w)*mix(vec3(1.,.55,.42),vec3(1.),w);dif*=mix(vec3(.55,.32,.28),vec3(1),sh);
+   float sp=pow(max(dot(n,normalize(L-d)),0.),mix(22.,90.,nail))*mix(.09,.45,nail)*sh,fr=pow(1.-max(dot(n,-d),0.),4.);
+   c=al*(dif*vec3(1.45,1.32,1.18)+vec3(.30,.27,.27)*ao)+sp+fr*vec3(.14,.07,.05)*ao;}
+  else{float fold=ns(p*vec3(1.6,3.5,1.6));n=normalize(n+(fold-.5)*.22);
+   c=vec3(.74,.73,.71)*(clamp(dot(n,L)*.75+.25,0.,1.)*mix(.45,1.,sh)*vec3(1.1,1.04,.96)+vec3(.22,.22,.24)*ao)*(.97+.06*ns(p*30.));}}
+ else if(M>0){float sh=M<4?shadow(p+n*.01):1.,ao=M<3?clamp(.45+hand(p+vec3(0,.3,0)).x*.9,0.,1.):1.;
+  float dif=max(dot(n,L),0.)*sh,fr=.04+.96*pow(1.-max(dot(n,-d),0.),5.);vec3 rf=reflect(d,n),al=vec3(.015,.013,.012);float gl=.55;
+  if(M==1){float x=fract(p.x);al=vec3(.79,.74,.65)*(.96+.05*ns(p*vec3(9,9,.7)))*(.82+.18*smoothstep(.022,.09,min(x,1.-x)));al*=mix(.6,1.,smoothstep(0.,.7,p.z));gl=.12;}
+  if(M==2){al=vec3(.012,.01,.01);gl=.5;rf=reflect(d,normalize(n+vec3(0,.05*sin(p.z),.03)));}
+  if(M==3){al=vec3(.45,.012,.02);gl=.02;}
+  if(M==5){al=vec3(.3);gl=.9;}
+  if(M==6){al=vec3(.028,.024,.022)*(.9+.2*ns(p*vec3(.6,30,30)));gl=.22;}
+  if(M==7){al=vec3(.03)+.05*step(.85,ns(p*vec3(5,22,1)));gl=.04;}
+  if(M==9){al=vec3(.36,.35,.33)*(.96+.08*ns(p*4.));gl=0.;}
+  if(M==1||M==2){if(K>=0&&tint>.5)al=mix(al,vec3(.95,.5,.12),P[K]*.7);}
+  c=al*(dif*vec3(1.35,1.24,1.08)+vec3(.34,.33,.34))*ao+gl*env(rf)*(fr+.05)*mix(.4,1.,sh)*ao;
+  if(M==8){vec2 q=(p.xy-vec2(21.8,4.5))/vec2(5.6,3.4);float ln=step(.9,fract(q.y*13.))*step(fract(q.y*2.6),.4);
+   int col=int(q.x*48.);float note=step(abs(q.y-roll[clamp(col,0,47)]),.025);c=vec3(.82,.85,.86)*(1.-.45*ln-.85*note);}}
+ else c=vec3(.01);
+ c=(c*(2.51*c+.03))/(c*(2.43*c+.59)+.14);c=pow(c,vec3(1./2.2))*(1.-.09*dot(uv*.6,uv*.6));
+ O=vec4(c+(h3(vec3(gl_FragCoord.xy,T))-.5)/90.,1);}
+</script>
+<script>
+"use strict";
+const $=i=>document.getElementById(i),clamp=(v,a,b)=>Math.min(b,Math.max(a,v)),ease=v=>{v=clamp(v,0,1);return v*v*(3-2*v)};
+/* keyboard layout: x in white-key units */
+const KEY=[];{let w=0;const off={1:-.1,3:.1,6:-.15,8:0,10:.15};for(let m=21;m<=108;m++){const s=m%12;s in off?KEY[m]={x:w+off[s],b:1}:(KEY[m]={x:w+.5,b:0},w++);}}
+/* MIDI */
+function parseMidi(buf){const d=new Uint8Array(buf);let p=0;while(p<d.length-4&&!(d[p]==77&&d[p+1]==84&&d[p+2]==104&&d[p+3]==100))p++;
+ if(p>=d.length-4)throw Error("Không phải file MIDI");
+ const u=n=>{let v=0;while(n--)v=v*256+(d[p++]||0);return v},vl=()=>{let v=0,b,i=0;do{b=d[p++];v=v*128+(b&127)}while(b&128&&++i<4);return v};
+ p+=4;const hl=u(4);u(2);let nt=u(2);const div=u(2);p+=hl-6;const ev=[];let tr=0;
+ while(nt>0&&p+8<=d.length){const id=u(4),len=u(4),end=Math.min(p+len,d.length);if(id!==0x4d54726b){p=end;continue}let tick=0,st=0;
+  while(p<end){tick+=vl();let b=d[p];if(b&128)p++;else b=st;
+   if(b===255){const ty=d[p++],l=vl();if(ty===0x51)ev.push({tick,k:0,v:(d[p]<<16)|(d[p+1]<<8)|d[p+2]});p+=l;}
+   else if(b===240||b===247){const l=vl();p+=l;}
+   else if(b>=128){st=b;const h=b>>4,c=b&15,a=d[p++],v=(h===12||h===13)?0:d[p++];
+    if((h===8||h===9)&&c!==9)ev.push({tick,k:h===9&&v?1:2,n:a,v,c,tr});else if(h===11&&a===64)ev.push({tick,k:3,v,c});}
+   else p++;}
+  p=end;tr++;nt--;}
+ ev.sort((a,b)=>a.tick-b.tick||(a.k===1)-(b.k===1));
+ let us=5e5,lt=0,s=0;const notes=[],open=new Map,ped={},held={};
+ for(const e of ev){s+=(e.tick-lt)*(div&0x8000?1/((256-(div>>8))*(div&255)):us/1e6/div);lt=e.tick;
+  if(!e.k){us=e.v;continue}
+  if(e.k===3){ped[e.c]=e.v>=64;if(!ped[e.c]){(held[e.c]||[]).forEach(n=>n.off=s);held[e.c]=[];}continue}
+  const id=e.c*128+e.n,o=open.get(id);
+  if(o){o.end=Math.max(s,o.start+.05);o.off=o.end;if(ped[e.c])(held[e.c]||=[]).push(o);open.delete(id);}
+  if(e.k===1){const n={m:e.n,start:s,end:s+.3,off:s+.3,vel:e.v/127,tr:e.tr};open.set(id,n);notes.push(n);}}
+ if(!notes.length)throw Error("File không có nốt nhạc");return notes;}
+/* hand split + Viterbi fingering */
+let notes=[],hands=[],keyNotes=[],dur=1;
+const SUB=[[],[],[],[],[],[]];for(let m=1;m<32;m++){const a=[0,1,2,3,4].filter(i=>m>>i&1);SUB[a.length].push(a);}
+function plan(list){
+ notes=list.sort((a,b)=>a.start-b.start||a.m-b.m);
+ for(const n of notes){let m=n.m;while(m<21)m+=12;while(m>108)m-=12;n.key=m;n.x=KEY[m].x;n.b=KEY[m].b;}
+ const avg={};notes.forEach(n=>{const a=avg[n.tr]||=[0,0];a[0]+=n.m;a[1]++});const ids=Object.keys(avg).sort((a,b)=>avg[a][0]/avg[a][1]-avg[b][0]/avg[b][1]);
+ const two=ids.length===2,pos=[16,30],last=[-9,-9],ev=[[],[]];
+ for(let i=0;i<notes.length;){let j=i+1;while(j<notes.length&&notes[j].start-notes[i].start<.035)j++;
+  const g=notes.slice(i,j).sort((a,b)=>a.x-b.x);let bk=0,bc=1e9;
+  for(let k=0;k<=g.length;k++){let c=0;[g.slice(0,k),g.slice(k)].forEach((s,h)=>{if(!s.length)return;const span=s.at(-1).x-s[0].x,mid=s.reduce((a,n)=>a+n.x,0)/s.length;
+     c+=Math.max(0,span-5)*6+Math.max(0,s.length-5)*20+Math.abs(mid-pos[h])*.7/(.6+(g[0].start-last[h])*2)+((h?mid<pos[0]+2:mid>pos[1]-2)?3:0);
+     for(const n of s){c+=Math.max(0,h?60-n.m:n.m-59)*.15;if(two&&String(n.tr)!==ids[h])c+=3;}});
+   if(c<bc){bc=c;bk=k}}
+  [g.slice(0,bk),g.slice(bk)].forEach((s,h)=>{if(s.length){ev[h].push({t:g[0].start,n:s.slice(0,5)});pos[h]=s.reduce((a,n)=>a+n.x,0)/s.length;last[h]=g[0].start;}});i=j;}
+ hands=ev.map((e,h)=>{let prev=null;
+  for(const E of e){const cur=SUB[E.n.length].map(s=>{const c=E.n.reduce((a,n,i)=>a+n.x-(s[i]-2),0)/s.length;
+     let own=0;E.n.forEach((n,i)=>{own+=Math.abs(n.x-c-(s[i]-2));if(n.b)own+=s[i]===(h?0:4)?2:(s[i]===(h?4:0)?.8:0)});
+     if(!prev)return{s,c,cost:own,p:null};let best=1e9,bp;
+     for(const q of prev.c){const dt=E.t-prev.E.t,dx=E.n[0].x-prev.E.n[0].x,ds=s[0]-q.s[0];
+      let v=q.cost+Math.abs(c-q.c)/(.35+dt*3);if(Math.abs(dx)>.3&&dx*ds<=0&&Math.abs(dx)<4)v+=1.6;if(Math.abs(dx)<.3&&ds)v+=1;
+      if(v<best){best=v;bp=q}}
+     return{s,c,cost:best+own,p:bp}});
+    E.c=cur;prev={E,c:cur};}
+  const fingers=[[],[],[],[],[]];
+  if(e.length){let q=e.at(-1).c.reduce((a,b)=>a.cost<b.cost?a:b);
+   for(let i=e.length-1;i>=0;i--){const E=e[i];E.pick=q;E.x=q.c;E.z=E.n.some(n=>n.b)?-1.1:0;q=q.p;}
+   e.forEach((E,i)=>E.n.forEach((n,k)=>{const s=E.pick.s[k],nx=e[i+1];
+     const end=nx&&Math.abs(nx.x-E.x)>1.2?Math.min(n.end,Math.max(n.start+.04,nx.t-.1)):n.end;
+     fingers[h?s:4-s].push({start:n.start,end,x:n.x,b:n.b});}));}
+  for(const f of fingers)for(let i=0;i<f.length-1;i++)f[i].end=Math.min(f[i].end,Math.max(f[i].start+.03,f[i+1].start-.06));
+  return{ev:e,fingers};});
+ keyNotes=Array.from({length:88},()=>[]);for(const n of notes)keyNotes[n.key-21].push(n);
+ for(const k of keyNotes)for(let i=0;i<k.length-1;i++)k[i].off=Math.min(k[i].off,Math.max(k[i].start+.02,k[i+1].start-.07)),k[i].end=Math.min(k[i].end,k[i].off);
+ dur=notes.reduce((a,n)=>Math.max(a,n.off),0)+1;}
+const lastAt=(a,t,f)=>{let l=0,r=a.length;while(l<r){const m=l+r>>1;a[m][f]<=t?l=m+1:r=m}return l-1};
+/* pose + IK */
+const J=new Float32Array(176),press=new Float32Array(88),lo=new Float32Array(6),hi=new Float32Array(6),cx=[17,30];
+const add=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]],sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],len=a=>Math.hypot(...a),mix=(a,b,t)=>a.map((v,i)=>v+(b[i]-v)*t);
+const toward=(a,b,l)=>{const v=sub(b,a),k=l/(len(v)||1);return[a[0]+v[0]*k,a[1]+v[1]*k,a[2]+v[2]*k]};
+/* thumb..pinky: base offset, segment lengths, radii */
+const F=[[[-1.3,1.3,9.3],[1.75,1.4,1.05],[.74,.53,.42,.33]],[[-1.02,1.78,7.6],[1.75,1.1,.92],[.48,.38,.32,.26]],[[-.1,1.9,7.45],[1.9,1.2,.96],[.49,.39,.32,.26]],[[.8,1.8,7.55],[1.8,1.12,.95],[.46,.37,.31,.25]],[[1.55,1.75,7.85],[1.42,.9,.88],[.41,.32,.27,.23]]];
+function pose(t){
+ hands.forEach((H,h)=>{const e=H.ev,side=h?1:-1;let i=lastAt(e,t,"t"),a=e[Math.max(i,0)],b=e[i+1];let x=a?a.x:(h?30:17),z=a?a.z:0,hop=0;
+  if(i>=0&&b){const mv=Math.min(.3,(b.t-a.t)*.85),u=ease((t-(b.t-mv))/mv);x+=(b.x-x)*u;z+=(b.z-z)*u;hop=Math.sin(u*Math.PI)*Math.min(.5,Math.abs(b.x-a.x)*.08);}
+  cx[h]=x;const lift=hop+Math.sin(t*1.7+h*2)*.03+(h&&hands[0]&&cx[1]-cx[0]<4?.55:0),o=h*22;
+  const wr=[x-side*.1,1.95+lift,11+z],el=[x+(h?4.6:-2.4),2.1+lift*.4,19.5+z*.3],pts=[wr,el];
+  J.set([...wr,.9],o*4);J.set([...el,1],o*4+4);
+  H.fingers.forEach((f,fi)=>{const s=h?fi:4-fi,[base,L,r]=F[fi],zc=fi===0?5.7:fi===4?5.3:4.9;
+   const rest=[x+(s-2)*1.03,.62+(fi===0?0:.12),zc+z];
+   const key=n=>{const p=press[KEY_INDEX(n.x,n.b)];return[n.x,(n.b?.55-.27*p:-.4*p)+r[3],n.b?3.35+(fi===0?.4:0):zc+(z<0?-.55:0)]};
+   const j=lastAt(f,t+.2,"start");let tip=rest;
+   if(j>=0){const n=f[j];if(t<n.start){const prv=f[j-1],from=prv&&t-prv.end<.14?key(prv):rest,u=ease(1-(n.start-t)/.2);tip=mix(from,key(n),u);tip[1]+=Math.sin(u*Math.PI)*.55;}
+    else if(t<=n.end)tip=key(n);else{const u=ease((t-n.end)/.16);tip=mix(key(n),rest,u);}}
+   let m=[x+side*-base[0],base[1]+lift,base[2]+z];const total=L[0]+L[1]+L[2];
+   if(len(sub(m,tip))>total*.94)m=toward(tip,m,total*.94);
+   let q=[m,add(mix(m,tip,.45),[fi?0:side*.35,fi?.72:.3,0]),add(mix(m,tip,.8),[0,fi?.65:.2,0]),tip];
+   for(let it=0;it<12;it++){q[3]=tip;for(let k=2;k>=0;k--)q[k]=toward(q[k+1],q[k],L[k]);q[0]=m;for(let k=1;k<4;k++)q[k]=toward(q[k-1],q[k],L[k-1]);}
+   q.forEach((v,k)=>{J.set([...v,r[k]],(o+2+fi*4+k)*4);pts.push(v)});});
+  const all=[...pts,mix(wr,el,.5)];for(let k=0;k<3;k++){lo[h*3+k]=Math.min(...all.map((v,i)=>v[k]-(i===1||i===all.length-1?3.6:2.3)));hi[h*3+k]=Math.max(...all.map((v,i)=>v[k]+(i===1||i===all.length-1?3.6:2.3)));}});}
+const KEYMAP=new Map(KEY.map((k,m)=>k&&[k.x+"_"+k.b,m-21]).filter(Boolean)),KEY_INDEX=(x,b)=>KEYMAP.get(x+"_"+b);
+function keys(t){const names=[],N="C C# D D# E F F# G G# A A# B".split(" ");keyNotes.forEach((a,k)=>{const i=lastAt(a,t+.035,"start");let v=0;
+  if(i>=0){const n=a[i];v=t<n.start?1-(n.start-t)/.035:t<=n.end?1:1-(t-n.end)/.08;}press[k]=clamp(v,0,1);if(press[k]>.6)names.push(N[(k+21)%12]+(Math.floor((k+21)/12)-1));});
+ $("now").textContent=names.join("  ");}
+/* audio */
+let ac,out,wave,noise,playing=false,pos=0,t0=0,next=0,voices=[];
+function initAudio(){if(ac)return;ac=new(window.AudioContext||window.webkitAudioContext)();out=ac.createGain();out.gain.value=$("vol").value;
+ const cp=ac.createDynamicsCompressor(),rv=ac.createConvolver(),wet=ac.createGain(),ir=ac.createBuffer(2,ac.sampleRate*1.8,ac.sampleRate);
+ for(let c=0;c<2;c++){const d=ir.getChannelData(c);for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,3.5);}
+ rv.buffer=ir;wet.gain.value=.12;out.connect(cp);out.connect(rv);rv.connect(wet);wet.connect(cp);cp.connect(ac.destination);
+ wave=ac.createPeriodicWave(new Float32Array(11),new Float32Array([0,1,.55,.3,.2,.11,.09,.05,.04,.025,.015]));
+ noise=ac.createBuffer(1,ac.sampleRate*.03,ac.sampleRate);noise.getChannelData(0).forEach((_,i,a)=>a[i]=(Math.random()*2-1)*(1-i/a.length)**4);}
+function sound(n,when,hold){const f=440*2**((n.m-69)/12),g=ac.createGain(),lp=ac.createBiquadFilter(),a=.05+n.vel*n.vel*.22,tau=clamp(2.6*(220/f)**.45,.35,4);
+ lp.type="lowpass";lp.frequency.setValueAtTime(Math.min(16000,f*(3+n.vel*9)),when);lp.frequency.setTargetAtTime(f*2,when,.5);
+ g.gain.setValueAtTime(0,when);g.gain.linearRampToValueAtTime(a,when+.005);g.gain.setTargetAtTime(a*.12,when+.005,tau*.6);g.gain.setTargetAtTime(0,when+hold,.09);
+ const os=[-1.3,1.3].map(c=>{const o=ac.createOscillator();o.setPeriodicWave(wave);o.frequency.value=f;o.detune.value=c;o.connect(lp);o.start(when);o.stop(when+hold+.6);return o});
+ const h=ac.createBufferSource(),hg=ac.createGain();h.buffer=noise;hg.gain.value=a*.35;h.connect(hg);hg.connect(lp);h.start(when);lp.connect(g);g.connect(out);
+ voices.push(...os,h);os[0].onended=()=>{g.disconnect();voices=voices.filter(v=>v!==os[0]&&v!==os[1]&&v!==h)};}
+const hush=()=>{voices.forEach(v=>{try{v.stop()}catch(e){}});voices=[]};
+const now=()=>playing?pos+(ac.currentTime-t0)*$("spd").value:pos;
+function setPlay(on){initAudio();ac.resume();if(on===playing)return;pos=now();if(on&&pos>=dur-.05)pos=0;playing=on;t0=ac.currentTime;hush();next=lastAt(notes,pos-.001,"start")+1;$("play").textContent=on?"Dừng":"Phát";}
+function seek(v){const was=playing;if(was)setPlay(false);pos=v;if(was)setPlay(true);}
+function schedule(){if(!playing)return;const t=now(),sp=+$("spd").value;while(next<notes.length&&notes[next].start<t+.2*sp){const n=notes[next++];sound(n,ac.currentTime+Math.max(0,n.start-t)/sp,Math.max(.08,(n.off-n.start)/sp));}if(t>=dur)setPlay(false);}
+setInterval(schedule,40);
+/* GL */
+const cv=$("c"),gl=cv.getContext("webgl2",{antialias:false,preserveDrawingBuffer:false});
+if(!gl){$("info").textContent="Trình duyệt này không có WebGL2.";throw Error("no webgl2")}
+const prog=gl.createProgram();for(const[type,src]of[[gl.VERTEX_SHADER,"#version 300 es\nvoid main(){gl_Position=vec4(vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.-1.,0,1);}"],[gl.FRAGMENT_SHADER,$("fs").text]]){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(s));gl.attachShader(prog,s);}
+gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){$("info").textContent="Lỗi shader: "+gl.getProgramInfoLog(prog);throw Error(gl.getProgramInfoLog(prog))}gl.useProgram(prog);
+const U={};for(const n of["R","ro","ta","Lo","Hi","J","P","tint","T","roll"])U[n]=gl.getUniformLocation(prog,n);
+let camX=25,prevT=performance.now();const roll=new Float32Array(48);
+function frame(ms){const dt=Math.min(.1,(ms-prevT)/1000);prevT=ms;const t=now();keys(t);pose(t);
+ const goal=$("follow").checked?clamp((cx[0]+cx[1])/2,10,42):26;camX+=(goal-camX)*Math.min(1,dt*1.2);
+ const k=Math.min(devicePixelRatio,2)*$("q").value*(devicePixelRatio<1.5&&$("q").value<2?1:.75),w=Math.min(2560,cv.clientWidth*k)|0,h=(w*cv.clientHeight/cv.clientWidth)|0;
+ if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;gl.viewport(0,0,w,h);}
+ const far=Math.max(1,Math.min(1.45,(cx[1]-cx[0])/12)),ta=[camX+.8,.9,6.4];
+ gl.uniform2f(U.R,w,h);gl.uniform3f(U.ta,...ta);gl.uniform3f(U.ro,ta[0]+13.5*far,ta[1]+13*far,ta[2]+14*far);
+ roll.fill(-1);for(let i=lastAt(notes,t,"start")+1;i<notes.length&&notes[i].start<t+4;i++)roll[clamp((notes[i].start-t)*12|0,0,47)]=(notes[i].m-21)/88;
+ gl.uniform1fv(U.roll,roll);gl.uniform4fv(U.J,J);gl.uniform3fv(U.Lo,lo);gl.uniform3fv(U.Hi,hi);gl.uniform1fv(U.P,press);gl.uniform1f(U.tint,$("tint").checked?1:0);gl.uniform1f(U.T,ms%97);
+ gl.drawArrays(gl.TRIANGLES,0,3);
+ $("seek").value=t/dur;const mm=s=>(s/60|0)+":"+String(s%60|0).padStart(2,"0");$("time").textContent=mm(t)+" / "+mm(dur);requestAnimationFrame(frame);}
+/* UI */
+async function load(file){if(!file)return;try{const n=parseMidi(await file.arrayBuffer());setPlay(false);pos=0;hush();plan(n);$("info").firstChild.textContent=file.name+" · "+n.length+" nốt";setPlay(true);}catch(e){$("info").firstChild.textContent="Không mở được: "+e.message;}}
+$("file").onchange=e=>load(e.target.files[0]);
+for(const ev of["pointerdown","keydown"])addEventListener(ev,()=>ac&&ac.resume());
+addEventListener("dragover",e=>e.preventDefault());addEventListener("drop",e=>{e.preventDefault();load(e.dataTransfer.files[0])});
+$("play").onclick=()=>setPlay(!playing);$("seek").oninput=e=>seek(e.target.value*dur);
+$("vol").oninput=e=>{if(out)out.gain.value=e.target.value};
+let spdOld=1;$("spd").onchange=e=>{if(playing){pos+=(ac.currentTime-t0)*spdOld;t0=ac.currentTime;hush();next=lastAt(notes,pos,"start")+1;}spdOld=+e.target.value};
+addEventListener("keydown",e=>{if(e.code==="Space"){e.preventDefault();setPlay(!playing)}if(e.code==="ArrowLeft")seek(Math.max(0,now()-5));if(e.code==="ArrowRight")seek(Math.min(dur,now()+5))});
+/* demo: Ode to Joy (Beethoven) */
+{const d=[];const mel=[64,64,65,67,67,65,64,62,60,60,62,64,64,62,62,64,64,65,67,67,65,64,62,60,60,62,64,62,60,60];
+ mel.forEach((m,i)=>{const s=.6+i*.42;d.push({m,start:s,end:s+.38,off:s+.4,vel:.7,tr:0})});
+ [[48,52,55],[43,50,55],[48,52,55],[43,50,55],[48,52,55],[43,50,55],[48,52,55],[43,48,52]].forEach((c,i)=>c.forEach(m=>{const s=.6+i*1.68;d.push({m,start:s,end:s+1.5,off:s+1.55,vel:.45,tr:1})}));plan(d);pos=1.05;}
+requestAnimationFrame(frame);
+</script></body></html>
